@@ -14,11 +14,11 @@ use ratatui::{
     },
     layout::{Position, Rect, Size},
 };
-use ratatui_image::protocol::Protocol;
 
 use crate::{
     browser::{Browser, Purpose, parse_dropped},
     engine::{self, Control, Engine, Event, Job, MODELS, Outcome, Params},
+    graphics::{Direct, Driver, Picture},
     preview::{self, MAX_ZOOM, Reply, Request, View},
     settings::{Format, Settings},
     ui::THEMES,
@@ -27,6 +27,7 @@ use crate::{
 pub enum Msg {
     Engine(Event),
     Preview(Reply),
+    Thumb(Reply),
     Gpus(Vec<String>),
 }
 
@@ -105,6 +106,18 @@ impl Running {
     }
 }
 
+/// Preview of the image selected in the file browser.
+#[derive(Default)]
+pub struct Thumb {
+    pub path: Option<PathBuf>,
+    /// Dimensions and file size.
+    pub info: String,
+    /// `None` while loading.
+    pub frame: Option<Result<(Picture, Size), String>>,
+    pub area: Size,
+    sent_area: Size,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Level {
     Info,
@@ -141,13 +154,17 @@ pub struct App {
     pub hits: Vec<(Rect, Hit)>,
     pub view: View,
     sent_view: Option<View>,
-    pub frame: Option<(Protocol, Size)>,
+    pub frame: Option<(Picture, Size)>,
     pub preview_error: Option<String>,
+    pub thumb: Thumb,
+    /// Image to place over the text once it is drawn.
+    pub overlay: Option<(Arc<Direct>, Rect)>,
     pub quit: bool,
     drag: Option<Hit>,
     clipboard: Option<arboard::Clipboard>,
     tx: Sender<Msg>,
     preview: Sender<Request>,
+    thumbs: Sender<Request>,
 }
 
 impl App {
@@ -157,6 +174,7 @@ impl App {
         graphics: String,
         tx: Sender<Msg>,
         preview: Sender<Request>,
+        thumbs: Sender<Request>,
     ) -> Self {
         let output_dir = settings
             .output_dir
@@ -165,11 +183,8 @@ impl App {
         let mut app = Self {
             saved: settings.clone(),
             view: View {
-                area: Size::default(),
-                zoom: 1.0,
-                center: (0.5, 0.5),
-                split: 0.5,
                 side_by_side: settings.side_by_side,
+                ..View::default()
             },
             settings,
             engine,
@@ -193,11 +208,14 @@ impl App {
             sent_view: None,
             frame: None,
             preview_error: None,
+            thumb: Thumb::default(),
+            overlay: None,
             quit: false,
             drag: None,
             clipboard: None,
             tx,
             preview,
+            thumbs,
         };
         match &app.engine {
             Ok(e) => {
@@ -362,6 +380,43 @@ impl App {
             self.sent_view = Some(self.view.clone());
             let _ = self.preview.send(Request::View(self.view.clone()));
         }
+        let area = self.thumb.area;
+        if self.thumb.sent_area != area && area != Size::default() {
+            self.thumb.sent_area = area;
+            let _ = self.thumbs.send(Request::View(View {
+                area,
+                ..View::default()
+            }));
+        }
+    }
+
+    /// Loads the preview for the file browser's selection. Call before drawing.
+    pub fn sync_thumb(&mut self) {
+        let path = match &self.popup {
+            Some(Popup::Browser(b)) => b.selected_image(),
+            _ => None,
+        };
+        if path == self.thumb.path {
+            return;
+        }
+        self.thumb.frame = None;
+        self.thumb.info.clear();
+        self.thumb.path = path.clone();
+        let _ = self.thumbs.send(match path {
+            Some(original) => {
+                if let Ok((w, h)) = engine::dimensions(&original) {
+                    self.thumb.info = format!("{w}x{h}");
+                }
+                if let Ok(m) = original.metadata() {
+                    self.thumb.info += &format!("  {}", file_size(m.len()));
+                }
+                Request::Show {
+                    original,
+                    upscaled: None,
+                }
+            }
+            None => Request::Clear,
+        });
     }
 
     // ---- actions ----
@@ -689,16 +744,26 @@ impl App {
                 }
                 self.gpus = g;
             }
-            Msg::Preview(Reply::Frame { protocol, size }) => {
-                if self.input.is_some() {
-                    self.preview_error = None;
-                    self.frame = Some((protocol, size));
+            Msg::Preview(r) => {
+                if self.input.as_ref() != Some(&r.path) {
+                    return;
+                }
+                match r.result {
+                    Ok(frame) => {
+                        self.preview_error = None;
+                        self.frame = Some(frame);
+                    }
+                    Err(e) => {
+                        self.log(e.clone());
+                        self.frame = None;
+                        self.preview_error = Some(e);
+                    }
                 }
             }
-            Msg::Preview(Reply::Failed(e)) => {
-                self.log(e.clone());
-                self.frame = None;
-                self.preview_error = Some(e);
+            Msg::Thumb(r) => {
+                if self.thumb.path.as_ref() == Some(&r.path) {
+                    self.thumb.frame = Some(r.result);
+                }
             }
             Msg::Engine(Event::Log(l)) => self.log(l),
             Msg::Engine(Event::Progress {
@@ -1206,6 +1271,13 @@ impl App {
     }
 }
 
+fn file_size(bytes: u64) -> String {
+    match bytes as f64 / 1e6 {
+        mb if mb >= 1.0 => format!("{mb:.1} MB"),
+        mb => format!("{:.0} kB", (mb * 1000.0).max(1.0)),
+    }
+}
+
 fn accepts(row: Row, c: char) -> bool {
     c.is_ascii_digit() || (row == Row::GpuId && matches!(c, ',' | '-'))
 }
@@ -1220,7 +1292,10 @@ fn spawn_quiet(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Starts the preview worker with messages wrapped for the main loop.
-pub fn spawn_preview(picker: ratatui_image::picker::Picker, tx: Sender<Msg>) -> Sender<Request> {
-    preview::spawn(picker, tx, Msg::Preview)
+/// Starts the workers for the main preview and for the file browser.
+pub fn spawn_previews(driver: Driver, tx: &Sender<Msg>) -> (Sender<Request>, Sender<Request>) {
+    (
+        preview::spawn(driver.clone(), false, tx.clone(), Msg::Preview),
+        preview::spawn(driver, true, tx.clone(), Msg::Thumb),
+    )
 }

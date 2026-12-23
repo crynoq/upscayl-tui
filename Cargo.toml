@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "Terminal UI for Upscayl, the AI image upscaler"
 license = "AGPL-3.0-only"
+repository = "https://github.com/crynoq/upscayl-tui"
+keywords = ["upscale", "image", "tui", "ai", "terminal"]
+categories = ["command-line-utilities", "multimedia::images"]
+exclude = ["assets", ".github"]
 
 [dependencies]
 anyhow = "1.0.105"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+base64 = "0.23.1"
 dirs = "7.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 ratatui = "0.30.2"

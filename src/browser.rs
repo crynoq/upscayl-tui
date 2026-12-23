@@ -141,6 +141,21 @@ impl Browser {
             .collect()
     }
 
+    /// The image under the cursor, or the one whose path was typed.
+    pub fn selected_image(&self) -> Option<PathBuf> {
+        if self.purpose != Purpose::InputImage {
+            return None;
+        }
+        if self.is_path_query() {
+            let path = expand_home(self.query.trim());
+            return (is_image(&path) && path.is_file()).then_some(path);
+        }
+        match self.entries().into_iter().nth(self.selected)? {
+            Entry::File(n) => Some(self.dir.join(n)),
+            _ => None,
+        }
+    }
+
     pub fn move_by(&mut self, delta: isize) {
         let len = self.entries().len();
         self.selected = self
@@ -296,7 +311,9 @@ mod tests {
                 Entry::File("dog.JPG".into())
             ]
         );
+        assert_eq!(b.selected_image(), None); // A folder is selected first.
         b.push("DOG");
+        assert_eq!(b.selected_image(), Some(t.path().join("dog.JPG")));
         assert_eq!(b.confirm(), Some(t.path().join("dog.JPG")));
 
         let mut b = Browser::new(Purpose::OutputFolder, t.path());

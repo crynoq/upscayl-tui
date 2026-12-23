@@ -5,14 +5,27 @@ use std::{
     sync::mpsc::{Receiver, Sender, channel},
 };
 
-use image::{DynamicImage, ImageReader, Rgba, RgbaImage, imageops};
+use image::{DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage, imageops};
 use ratatui::layout::Size;
-use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
+
+use crate::graphics::{Driver, Picture};
 
 /// Decoded images are shrunk to this side length to bound memory use.
 const MAX_SIDE: u32 = 6000;
 const MAX_DECODE_BYTES: u64 = 3 << 30;
 pub const MAX_ZOOM: f64 = 16.0;
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            area: Size::default(),
+            zoom: 1.0,
+            center: (0.5, 0.5),
+            split: 0.5,
+            side_by_side: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -35,26 +48,30 @@ pub enum Request {
     Clear,
 }
 
-pub enum Reply {
-    Frame { protocol: Protocol, size: Size },
-    Failed(String),
+pub struct Reply {
+    /// The original image this belongs to, so late replies can be ignored.
+    pub path: PathBuf,
+    pub result: Result<(Picture, Size), String>,
 }
 
+/// `upright` applies EXIF rotation. The comparison leaves it off, to show the
+/// pixels the engine works on.
 pub fn spawn<T: Send + 'static>(
-    picker: Picker,
+    driver: Driver,
+    upright: bool,
     tx: Sender<T>,
     wrap: fn(Reply) -> T,
 ) -> Sender<Request> {
     let (req_tx, req_rx) = channel();
     std::thread::spawn(move || {
-        worker(picker, req_rx, |r| {
+        worker(driver, upright, req_rx, |r| {
             let _ = tx.send(wrap(r));
         })
     });
     req_tx
 }
 
-fn worker(picker: Picker, rx: Receiver<Request>, reply: impl Fn(Reply)) {
+fn worker(driver: Driver, upright: bool, rx: Receiver<Request>, reply: impl Fn(Reply)) {
     let mut original: Option<(PathBuf, RgbaImage)> = None;
     let mut upscaled: Option<RgbaImage> = None;
     let mut view: Option<View> = None;
@@ -76,52 +93,66 @@ fn worker(picker: Picker, rx: Receiver<Request>, reply: impl Fn(Reply)) {
             upscaled = None;
             if original.as_ref().is_none_or(|(p, _)| *p != orig_path) {
                 original = None;
-                match load(&orig_path) {
+                match load(&orig_path, upright) {
                     Ok(img) => original = Some((orig_path, img)),
                     Err(e) => {
-                        reply(Reply::Failed(e));
+                        reply(Reply {
+                            path: orig_path,
+                            result: Err(e),
+                        });
                         continue;
                     }
                 }
             }
             if let Some(p) = up_path {
-                match load(&p) {
+                match load(&p, upright) {
                     Ok(img) => upscaled = Some(img),
                     Err(e) => {
-                        reply(Reply::Failed(e));
+                        if let Some((path, _)) = &original {
+                            reply(Reply {
+                                path: path.clone(),
+                                result: Err(e),
+                            });
+                        }
                         continue;
                     }
                 }
             }
         }
-        let (Some((_, orig)), Some(v)) = (&original, &view) else {
+        let (Some((path, orig)), Some(v)) = (&original, &view) else {
             continue;
         };
         if v.area.width < 2 || v.area.height < 1 {
             continue;
         }
-        let font = picker.font_size();
-        let (fw, fh) = (font.width.max(1) as u32, font.height.max(1) as u32);
+        let (fw, fh) = driver.font_size();
         let canvas = (v.area.width as u32 * fw, v.area.height as u32 * fh);
         let frame = compose(orig, upscaled.as_ref(), v, canvas);
         let size = Size::new(
             (frame.width().div_ceil(fw) as u16).min(v.area.width),
             (frame.height().div_ceil(fh) as u16).min(v.area.height),
         );
-        match picker.new_protocol(DynamicImage::ImageRgba8(frame), size, Resize::Fit(None)) {
-            Ok(protocol) => reply(Reply::Frame { protocol, size }),
-            Err(e) => reply(Reply::Failed(e.to_string())),
-        }
+        let result = driver.encode(frame, size).map(|p| (p, size));
+        reply(Reply {
+            path: path.clone(),
+            result,
+        });
     }
 }
 
-fn load(path: &Path) -> Result<RgbaImage, String> {
+fn load(path: &Path, upright: bool) -> Result<RgbaImage, String> {
     let decode = || -> image::ImageResult<DynamicImage> {
         let mut reader = ImageReader::open(path)?.with_guessed_format()?;
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(MAX_DECODE_BYTES);
         reader.limits(limits);
-        reader.decode()
+        let mut decoder = reader.into_decoder()?;
+        let orientation = decoder.orientation();
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        if upright && let Ok(o) = orientation {
+            img.apply_orientation(o);
+        }
+        Ok(img)
     };
     let img = decode().map_err(|e| format!("No preview for {}: {e}", path.display()))?;
     let img = if img.width().max(img.height()) > MAX_SIDE {

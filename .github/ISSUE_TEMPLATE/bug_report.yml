@@ -1,0 +1,24 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include the steps, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Arch Linux, RTX 4060 Ti, Konsole 26.12
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Open the Log tab and press c to copy it. Remove private paths first.
+      render: text

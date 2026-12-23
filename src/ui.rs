@@ -1,6 +1,6 @@
 //! Drawing. Also records where clickable things are, in `App::hits`.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use ratatui::{
     Frame,
@@ -9,12 +9,12 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap},
 };
-use ratatui_image::Image;
 
 use crate::{
     app::{App, Hit, Level, Popup, Row, Tab},
-    browser::Entry,
+    browser::{Entry, Purpose},
     engine::MODELS,
+    graphics::{Direct, Picture},
 };
 
 pub struct Theme {
@@ -148,6 +148,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .find(|t| t.name == app.settings.theme)
         .unwrap_or(&THEMES[0]);
     app.hits.clear();
+    app.overlay = None;
     let area = f.area();
     let mut base = fg(t.text);
     if let Some(bg) = t.bg {
@@ -751,7 +752,7 @@ fn image_pane(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
                 .wrap(Wrap { trim: true }),
             pic,
         );
-    } else if let Some((protocol, size)) = &app.frame {
+    } else if let Some((image, size)) = &app.frame {
         let (w, h) = (size.width.min(pic.width), size.height.min(pic.height));
         let r = Rect::new(
             pic.x + (pic.width - w) / 2,
@@ -761,7 +762,7 @@ fn image_pane(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
         );
         // Terminal graphics cannot sit under a popup on every terminal, so hide them.
         if app.popup.is_none() {
-            f.render_widget(Image::new(protocol), r);
+            app.overlay = picture(f, image, r);
         }
         app.hits.push((r, Hit::Image));
     } else {
@@ -1027,12 +1028,28 @@ fn popup(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
             }
         }
         Popup::Browser(b) => {
+            let images = b.purpose == Purpose::InputImage;
             let r = frame(
                 f,
                 t,
-                centered(area, 90, area.height.saturating_sub(2)),
+                centered(
+                    area,
+                    if images { 130 } else { 90 },
+                    area.height.saturating_sub(2),
+                ),
                 b.purpose.title(),
             );
+            let (r, side) = if images && r.width >= 56 {
+                let [list, _, side] = Layout::horizontal([
+                    Constraint::Percentage(45),
+                    Constraint::Length(2),
+                    Constraint::Min(0),
+                ])
+                .areas(r);
+                (list, side)
+            } else {
+                (r, Rect::ZERO)
+            };
             let [dir, query, list] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -1080,6 +1097,49 @@ fn popup(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
                 f.render_widget(line, row);
                 app.hits.push((row, Hit::Item(i)));
             }
+            thumbnail(f, app, t, side);
         }
     }
+}
+
+/// Draws an image, or returns it if it has to be placed after the text.
+fn picture(f: &mut Frame, image: &Picture, area: Rect) -> Option<(Arc<Direct>, Rect)> {
+    match image {
+        Picture::Widget(p) => {
+            f.render_widget(ratatui_image::Image::new(p), area);
+            None
+        }
+        Picture::Direct(d) => Some((d.clone(), area)),
+    }
+}
+
+fn thumbnail(f: &mut Frame, app: &mut App, t: &Theme, area: Rect) {
+    let [pic, info] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    app.thumb.area = pic.as_size();
+    if area.is_empty() {
+        return;
+    }
+    let note = |f: &mut Frame, text: &str| {
+        let r = Rect::new(pic.x, pic.y + pic.height / 2, pic.width, pic.height.min(3));
+        f.render_widget(
+            Paragraph::new(text)
+                .style(fg(t.dim))
+                .centered()
+                .wrap(Wrap { trim: true }),
+            r.intersection(pic),
+        );
+    };
+    match (&app.thumb.path, &app.thumb.frame) {
+        (None, _) => note(f, "Select an image to preview it."),
+        (_, None) => note(f, "Loading…"),
+        (_, Some(Err(_))) => note(f, "No preview: this image can't be read."),
+        (_, Some(Ok((image, size)))) => {
+            let r = centered(pic, size.width, size.height);
+            app.overlay = picture(f, image, r);
+        }
+    }
+    f.render_widget(
+        Line::styled(app.thumb.info.as_str(), fg(t.dim)).centered(),
+        info,
+    );
 }

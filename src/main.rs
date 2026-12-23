@@ -1,6 +1,7 @@
 mod app;
 mod browser;
 mod engine;
+mod graphics;
 mod preview;
 mod settings;
 mod ui;
@@ -15,7 +16,8 @@ use ratatui::crossterm::{
     },
     execute,
 };
-use ratatui_image::picker::{Picker, ProtocolType};
+
+use graphics::{Driver, Kind, Placed};
 
 const HELP: &str = "\
 Terminal UI for Upscayl, the AI image upscaler
@@ -25,8 +27,8 @@ Usage: upscayl-tui [OPTIONS] [IMAGE|FOLDER]
 Options:
       --engine <FILE>    Path to upscayl-bin       [env: UPSCAYL_BIN]
       --models <FOLDER>  Path to the models folder [env: UPSCAYL_MODELS]
-      --graphics <KIND>  How to draw previews: kitty, sixel, iterm2 or blocks
-                         (default: detected from the terminal)
+      --graphics <KIND>  How to draw previews: kitty, kitty-old, sixel, iterm2
+                         or blocks (default: detected from the terminal)
   -h, --help             Show this help
   -V, --version          Show the version";
 
@@ -34,7 +36,7 @@ Options:
 struct Args {
     engine: Option<PathBuf>,
     models: Option<PathBuf>,
-    graphics: Option<ProtocolType>,
+    graphics: Option<Kind>,
     input: Option<PathBuf>,
 }
 
@@ -54,13 +56,15 @@ fn parse_args() -> Result<Option<Args>> {
                 return Ok(None);
             }
             Some("--graphics") => {
-                args.graphics = Some(match it.next().as_deref().and_then(|v| v.to_str()) {
-                    Some("kitty") => ProtocolType::Kitty,
-                    Some("sixel") => ProtocolType::Sixel,
-                    Some("iterm2") => ProtocolType::Iterm2,
-                    Some("blocks") => ProtocolType::Halfblocks,
-                    _ => bail!("--graphics needs one of: kitty, sixel, iterm2, blocks"),
-                });
+                let kind = it
+                    .next()
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .and_then(Kind::parse);
+                if kind.is_none() {
+                    bail!("--graphics needs one of: kitty, kitty-old, sixel, iterm2, blocks");
+                }
+                args.graphics = kind;
             }
             Some("--") => only_paths = true,
             Some(f @ ("--engine" | "--models")) => {
@@ -107,18 +111,13 @@ fn main() -> Result<()> {
     }));
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     // The query must run in raw mode and before anything else reads stdin.
-    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    // Konsole reports Sixel support, but its iTerm2 image support works better.
-    let konsole = std::env::var_os("KONSOLE_VERSION").is_some()
-        && picker.protocol_type() == ProtocolType::Sixel;
-    if let Some(p) = args.graphics.or(konsole.then_some(ProtocolType::Iterm2)) {
-        picker.set_protocol_type(p);
-    }
-    let graphics = format!("{:?}", picker.protocol_type());
+    let driver = Driver::detect(args.graphics);
+    let graphics = driver.name();
+    let mut placed = Placed::default();
 
     let (tx, rx) = channel();
-    let preview = app::spawn_preview(picker, tx.clone());
-    let mut app = app::App::new(settings, engine, graphics, tx, preview);
+    let (preview, thumbs) = app::spawn_previews(driver, &tx);
+    let mut app = app::App::new(settings, engine, graphics, tx, preview, thumbs);
     if let Some(e) = settings_error {
         app.toast(
             app::Level::Error,
@@ -138,7 +137,9 @@ fn main() -> Result<()> {
             }
             dirty |= app.tick();
             if dirty {
+                app.sync_thumb();
                 terminal.draw(|f| ui::draw(f, &mut app))?;
+                placed.sync(&mut stdout(), app.overlay.take())?;
                 app.sync_view();
                 dirty = false;
             }
@@ -149,6 +150,7 @@ fn main() -> Result<()> {
                         Event::Key(k) => app.on_key(k),
                         Event::Mouse(m) => app.on_mouse(m),
                         Event::Paste(t) => app.on_paste(&t),
+                        Event::Resize(..) => placed.clear(&mut stdout())?,
                         _ => {}
                     }
                     if !event::poll(Duration::ZERO)? {
@@ -162,6 +164,7 @@ fn main() -> Result<()> {
         Ok(())
     })();
 
+    let _ = placed.clear(&mut stdout());
     app.shutdown();
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
